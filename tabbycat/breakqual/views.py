@@ -4,8 +4,10 @@ import logging
 from django.conf import settings
 from django.contrib import messages
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.db.models import Count, Q
 from django.forms import HiddenInput, ModelForm
+from django.http import HttpResponseRedirect
 from django.utils.html import escape
 from django.utils.translation import gettext as _, ngettext
 from django.views.generic import FormView, TemplateView
@@ -18,7 +20,7 @@ from participants.models import Team
 from participants.views import EditSpeakerCategoriesView, UpdateEligibilityEditView as BaseUpdateEligibilityEditView
 from results.models import TeamScore
 from tournaments.mixins import PublicTournamentPageMixin, SingleObjectFromTournamentMixin, TournamentMixin
-from tournaments.models import Round
+from tournaments.models import Round, Tournament
 from tournaments.utils import get_side_name
 from users.permissions import Permission
 from utils.misc import reverse_tournament
@@ -110,20 +112,16 @@ class PublicBreakingTeamsView(PublicTournamentPageMixin, BaseBreakingTeamsView):
 class GenerateBreakMixin:
 
     def generate_break(self, categories):
-        """Generates the break for the given categories. Adds a messages error
-        for each category where break generation failed; returns a string
-        containing a list of names of categories where breaks were successfully
-        generated."""
-        successes = []
+        """Generate each category, propagating errors to the enclosing transaction."""
+        names = []
         for category in categories:
             try:
                 BreakGenerator(category).generate()
             except BreakGeneratorError as e:
-                messages.error(self.request, _("There was an error generating the break for category "
-                    "%(category)s: %(message)s") % {'category': category.name, 'message': str(e)})
-            else:
-                successes.append(category.name)
-        return ", ".join(successes)
+                raise BreakGeneratorError(_("There was an error generating the break for category "
+                    "%(category)s: %(message)s") % {'category': category.name, 'message': str(e)}) from e
+            names.append(category.name)
+        return ", ".join(names)
 
 
 class BreakingTeamsFormView(GenerateBreakMixin, LogActionMixin, AdministratorMixin, BaseBreakingTeamsView, FormView):
@@ -136,12 +134,9 @@ class BreakingTeamsFormView(GenerateBreakMixin, LogActionMixin, AdministratorMix
     edit_permission = Permission.GENERATE_BREAK
 
     def get_action_log_type(self):
-        if 'save_update_all' in self.request.POST:
+        if self.update_all:
             return ActionLogEntry.ActionType.BREAK_UPDATE_ALL
-        elif 'save_update_one' in self.request.POST:
-            return ActionLogEntry.ActionType.BREAK_UPDATE_ONE
-        else:
-            return ActionLogEntry.ActionType.BREAK_EDIT_REMARKS
+        return ActionLogEntry.ActionType.BREAK_UPDATE_ONE
 
     def get_success_url(self):
         return reverse_tournament('breakqual-teams', self.tournament, kwargs={'category': self.object.slug})
@@ -181,22 +176,16 @@ class BreakingTeamsFormView(GenerateBreakMixin, LogActionMixin, AdministratorMix
     def form_valid(self, form):
         form.save()
 
-        if 'save_update_all' in self.request.POST:
-            successes = self.generate_break(self.tournament.breakcategory_set.order_by('-priority'))
-            if successes:
-                messages.success(self.request, _("Changes to breaking team remarks saved "
-                        "and teams break updated for the following break categories: "
-                        "%(categories)s.") % {'categories': successes})
-
-        elif 'save_update_one' in self.request.POST:
-            successes = self.generate_break([self.object])
-            if successes:
-                messages.success(self.request, _("Changes to breaking team remarks saved "
-                        "and teams break updated for break category %(category)s.") %
-                        {'category': self.object.name})
-
+        if self.update_all:
+            categories = self.generate_break(self.tournament.breakcategory_set.order_by('-priority'))
+            messages.success(self.request, _("Changes to breaking team remarks saved "
+                    "and teams break updated for the following break categories: "
+                    "%(categories)s.") % {'categories': categories})
         else:
-            messages.success(self.request, _("Changes to breaking team remarks saved."))
+            self.generate_break([self.object])
+            messages.success(self.request, _("Changes to breaking team remarks saved "
+                    "and teams break updated for break category %(category)s.") %
+                    {'category': self.object.name})
 
         return super().form_valid(form)
 
@@ -206,7 +195,20 @@ class BreakingTeamsFormView(GenerateBreakMixin, LogActionMixin, AdministratorMix
 
     def post(self, request, *args, **kwargs):
         self.object = self.get_object()
-        return super().post(request, *args, **kwargs)
+        update_all = request.POST.getlist('save_update_all')
+        update_one = request.POST.getlist('save_update_one')
+        if len(update_all) + len(update_one) != 1:
+            messages.error(request, _("Choose one break update action. No remarks were saved."))
+            return HttpResponseRedirect(self.get_success_url())
+
+        self.update_all = bool(update_all)
+        try:
+            with transaction.atomic():
+                Tournament.objects.select_for_update().get(pk=self.tournament.pk)
+                return super().post(request, *args, **kwargs)
+        except BreakGeneratorError as e:
+            messages.error(request, str(e))
+            return HttpResponseRedirect(self.get_success_url())
 
 
 class GenerateAllBreaksView(GenerateBreakMixin, LogActionMixin, TournamentMixin, AdministratorMixin, PostOnlyRedirectView):
@@ -216,15 +218,19 @@ class GenerateAllBreaksView(GenerateBreakMixin, LogActionMixin, TournamentMixin,
     edit_permission = Permission.GENERATE_BREAK
 
     def post(self, request, *args, **kwargs):
-        BreakingTeam.objects.filter(break_category__tournament=self.tournament).delete()
         tournament = self.tournament
-
-        successes = self.generate_break(tournament.breakcategory_set.order_by('-priority'))
-        if successes:
-            messages.success(request, _("Teams break generated for the following break categories: "
-                "%(categories)s.") % {'categories': successes})
-
-        self.log_action()
+        try:
+            with transaction.atomic():
+                Tournament.objects.select_for_update().get(pk=tournament.pk)
+                BreakingTeam.objects.filter(break_category__tournament=tournament).delete()
+                categories = self.generate_break(tournament.breakcategory_set.order_by('-priority'))
+                self.log_action()
+        except BreakGeneratorError as e:
+            messages.error(request, str(e))
+        else:
+            if categories:
+                messages.success(request, _("Teams break generated for the following break categories: "
+                    "%(categories)s.") % {'categories': categories})
         return super().post(request, *args, **kwargs)
 
 

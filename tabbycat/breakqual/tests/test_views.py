@@ -2,8 +2,10 @@ import json
 import logging
 
 from django.contrib.auth import get_user_model
+from django.contrib.messages import get_messages
 from django.test import TestCase
 
+from actionlog.models import ActionLogEntry
 from breakqual.models import BreakingTeam
 from draw.models import Debate
 from results.models import BallotSubmission, TeamScore
@@ -47,6 +49,63 @@ class AdminBreakingTeamsViewTest(CompletedTournamentTestMixin, TestCase):
         super().setUp()
         self.admin = get_user_model().objects.create(username='break_admin', is_superuser=True)
         self.client.force_login(self.admin)
+
+    def test_missing_or_conflicting_update_action_leaves_remarks_unchanged(self):
+        category = self.tournament.breakcategory_set.get(slug='open')
+        team = category.breakingteam_set.get(break_rank=1)
+        url = self.reverse_url('breakqual-teams', category=category.slug)
+        for action in ({}, {'save_update_one': '', 'save_update_all': ''}):
+            with self.subTest(action=action):
+                response = self.client.post(url, {f'remark_{team.team_id}': BreakingTeam.Remark.WITHDRAWN, **action})
+                self.assertRedirects(response, url, fetch_redirect_response=False)
+                self.assertTrue(any('No remarks were saved' in str(message) for message in get_messages(response.wsgi_request)))
+                team.refresh_from_db()
+                self.assertIsNone(team.remark)
+                self.assertEqual(team.break_rank, 1)
+        self.assertFalse(ActionLogEntry.objects.filter(user=self.admin).exists())
+
+    def test_withdrawal_recalculates_the_selected_break(self):
+        category = self.tournament.breakcategory_set.get(slug='open')
+        team = category.breakingteam_set.get(break_rank=1)
+        url = self.reverse_url('breakqual-teams', category=category.slug)
+
+        response = self.client.post(url, {'save_update_one': '', f'remark_{team.team_id}': BreakingTeam.Remark.WITHDRAWN})
+
+        self.assertRedirects(response, url, fetch_redirect_response=False)
+        team.refresh_from_db()
+        self.assertEqual(team.remark, BreakingTeam.Remark.WITHDRAWN)
+        self.assertIsNone(team.break_rank)
+        self.assertEqual(category.breakingteam_set.filter(break_rank__isnull=False).count(), category.break_size)
+        self.assertTrue(ActionLogEntry.objects.filter(user=self.admin, type=ActionLogEntry.ActionType.BREAK_UPDATE_ONE).exists())
+
+    def test_failed_update_rolls_back_withdrawal(self):
+        category = self.tournament.breakcategory_set.get(slug='open')
+        category.break_size = self.tournament.team_set.count()
+        category.save(update_fields=['break_size'])
+        team = category.breakingteam_set.get(break_rank=1)
+        url = self.reverse_url('breakqual-teams', category=category.slug)
+
+        response = self.client.post(url, {'save_update_one': '', f'remark_{team.team_id}': BreakingTeam.Remark.WITHDRAWN})
+
+        self.assertRedirects(response, url, fetch_redirect_response=False)
+        self.assertTrue(any('too few teams eligible' in str(message) for message in get_messages(response.wsgi_request)))
+        team.refresh_from_db()
+        self.assertIsNone(team.remark)
+        self.assertEqual(team.break_rank, 1)
+        self.assertFalse(ActionLogEntry.objects.filter(user=self.admin).exists())
+
+    def test_failed_regeneration_preserves_existing_breaks(self):
+        category = self.tournament.breakcategory_set.get(slug='open')
+        category.break_size = self.tournament.team_set.count() + 1
+        category.save(update_fields=['break_size'])
+        records = BreakingTeam.objects.filter(break_category__tournament=self.tournament).order_by('pk')
+        original = list(records.values('pk', 'break_rank', 'remark'))
+
+        response = self.client.post(self.reverse_url('breakqual-generate-all', category=category.slug))
+
+        self.assertRedirects(response, self.reverse_url('breakqual-teams', category=category.slug), fetch_redirect_response=False)
+        self.assertTrue(any('too few teams eligible' in str(message) for message in get_messages(response.wsgi_request)))
+        self.assertEqual(list(records.values('pk', 'break_rank', 'remark')), original)
 
     def test_remark_column_uses_form_select_cells(self):
         category = self.tournament.breakcategory_set.get(slug='open')
